@@ -40,11 +40,7 @@ fn text_response(text: &str) -> ChatResponse {
     }
 }
 
-fn new_agent(
-    provider: Arc<FauxProvider>,
-    log_path: &PathBuf,
-    max_steps: u32,
-) -> Agent {
+fn new_agent(provider: Arc<FauxProvider>, log_path: &PathBuf, max_steps: u32) -> Agent {
     let log = EventLog::create(log_path).expect("create log");
     Agent::new(
         provider,
@@ -61,8 +57,12 @@ fn new_agent(
 fn events_are_appended_as_numbered_jsonl() {
     let path = tmp_log_path();
     let mut log = EventLog::create(&path).unwrap();
-    log.append(&Event::UserMessage { text: "hi".into() }).unwrap();
-    log.append(&Event::TurnEnded { reason: TurnEnd::Completed }).unwrap();
+    log.append(&Event::UserMessage { text: "hi".into() })
+        .unwrap();
+    log.append(&Event::TurnEnded {
+        reason: TurnEnd::Completed,
+    })
+    .unwrap();
 
     let records = read_records(&path).unwrap();
     assert_eq!(records.len(), 2);

@@ -30,10 +30,18 @@ pub enum Event {
     },
     /// A tool call has started; its result arrives as `ToolReturned`.
     /// 工具调用已开始，结果以 `ToolReturned` 到达。
-    ToolInvoked { call_id: String, name: String, args: Value },
+    ToolInvoked {
+        call_id: String,
+        name: String,
+        args: Value,
+    },
     /// The result of a tool call; `ok` is false when execution failed.
     /// 工具调用的结果；执行失败时 `ok` 为 false。
-    ToolReturned { call_id: String, ok: bool, content: String },
+    ToolReturned {
+        call_id: String,
+        ok: bool,
+        content: String,
+    },
     /// The turn is over; the reason tells why.
     /// 本轮结束，reason 说明结束的原因。
     TurnEnded { reason: TurnEnd },

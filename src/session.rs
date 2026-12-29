@@ -45,14 +45,22 @@ impl EventLog {
                 fs::create_dir_all(parent)?;
             }
         }
-        let writer = File::create(&path).with_context(|| format!("create log {}", path.display()))?;
-        Ok(Self { writer, next_seq: 0, path })
+        let writer =
+            File::create(&path).with_context(|| format!("create log {}", path.display()))?;
+        Ok(Self {
+            writer,
+            next_seq: 0,
+            path,
+        })
     }
 
     /// Append one event as a JSON line and flush so the file stays readable live.
     /// 把一条事件作为 JSON 行追加并刷新，使文件在运行中也可读。
     pub fn append(&mut self, event: &Event) -> Result<()> {
-        let record = EventRecord { seq: self.next_seq, event: event.clone() };
+        let record = EventRecord {
+            seq: self.next_seq,
+            event: event.clone(),
+        };
         let line = serde_json::to_string(&record)?;
         writeln!(self.writer, "{line}")?;
         self.writer.flush()?;
@@ -87,6 +95,9 @@ pub fn read_records(path: &Path) -> Result<Vec<EventRecord>> {
 /// Default log location: `.hames/sessions/session-<epoch_ms>.jsonl`.
 /// 默认日志位置：`.hames/sessions/session-<epoch_ms>.jsonl`。
 pub fn default_log_path() -> PathBuf {
-    let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
     PathBuf::from(".hames/sessions").join(format!("session-{ms}.jsonl"))
 }

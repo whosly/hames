@@ -48,7 +48,10 @@ pub enum Message {
     User { content: String },
     /// Model output, possibly with tool calls.
     /// 模型输出，可能带有工具调用。
-    Assistant { content: String, tool_calls: Vec<ToolCall> },
+    Assistant {
+        content: String,
+        tool_calls: Vec<ToolCall>,
+    },
     /// Result of one tool call, matched by `call_id`.
     /// 一次工具调用的结果，通过 `call_id` 匹配。
     Tool { call_id: String, content: String },
@@ -227,7 +230,10 @@ fn wire_message(message: &Message) -> Value {
     match message {
         Message::System { content } => json!({ "role": "system", "content": content }),
         Message::User { content } => json!({ "role": "user", "content": content }),
-        Message::Assistant { content, tool_calls } => {
+        Message::Assistant {
+            content,
+            tool_calls,
+        } => {
             let mut v = json!({ "role": "assistant", "content": content });
             // Omit tool_calls entirely when empty; the API expects the field only when present.
             // 没有工具调用时整个字段省略；API 只在有调用时期望该字段。
@@ -288,7 +294,10 @@ impl Provider for OpenAiCompatProvider {
             .await
             .context("send chat completion request")?;
         let status = response.status();
-        let text = response.text().await.context("read provider response body")?;
+        let text = response
+            .text()
+            .await
+            .context("read provider response body")?;
         if !status.is_success() {
             bail!("provider returned {status}: {text}");
         }
@@ -322,7 +331,10 @@ impl Provider for OpenAiCompatProvider {
                     .and_then(Value::as_str)
                     .context("tool_call has no function name")?
                     .to_string();
-                let raw_args = function.get("arguments").and_then(Value::as_str).unwrap_or("{}");
+                let raw_args = function
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}");
                 let args = if raw_args.trim().is_empty() {
                     json!({})
                 } else {
@@ -338,9 +350,17 @@ impl Provider for OpenAiCompatProvider {
             completion_tokens: v["usage"]["completion_tokens"].as_u64().unwrap_or(0) as u32,
         };
         let finish_reason = FinishReason::from_wire(
-            choice.get("finish_reason").and_then(Value::as_str).unwrap_or(""),
+            choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
         );
 
-        Ok(ChatResponse { content, tool_calls, usage, finish_reason })
+        Ok(ChatResponse {
+            content,
+            tool_calls,
+            usage,
+            finish_reason,
+        })
     }
 }

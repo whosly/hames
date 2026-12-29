@@ -70,7 +70,12 @@ impl Agent {
         log: EventLog,
         config: AgentConfig,
     ) -> Self {
-        Self { provider, tools, log, config }
+        Self {
+            provider,
+            tools,
+            log,
+            config,
+        }
     }
 
     /// Path of the session log this agent writes.
@@ -84,15 +89,21 @@ impl Agent {
     /// 驱动一轮：输入用户消息，循环直到模型停止调用工具或触达限制。
     /// 每一步都会追加到会话日志中。
     pub async fn run_turn(&mut self, user_text: &str) -> Result<TurnOutcome> {
-        self.log.append(&Event::UserMessage { text: user_text.to_string() })?;
+        self.log.append(&Event::UserMessage {
+            text: user_text.to_string(),
+        })?;
 
         // Stage 1: messages live in memory for one turn.
         // Stage 2 replaces this with a pure `assemble(events, budget)` function.
         // 第一站：消息列表只在一轮之内保存在内存里。
         // 第二站会用纯函数 `assemble(events, budget)` 替换它。
         let mut messages = vec![
-            Message::System { content: self.config.system_prompt.clone() },
-            Message::User { content: user_text.to_string() },
+            Message::System {
+                content: self.config.system_prompt.clone(),
+            },
+            Message::User {
+                content: user_text.to_string(),
+            },
         ];
 
         let mut final_text = String::new();
@@ -113,7 +124,9 @@ impl Agent {
             let response = match self.provider.complete(request).await {
                 Ok(response) => response,
                 Err(err) => {
-                    self.log.append(&Event::TurnEnded { reason: TurnEnd::Error })?;
+                    self.log.append(&Event::TurnEnded {
+                        reason: TurnEnd::Error,
+                    })?;
                     return Err(err);
                 }
             };
@@ -160,7 +173,10 @@ impl Agent {
                     ok,
                     content: content.clone(),
                 })?;
-                messages.push(Message::Tool { call_id: call.id, content });
+                messages.push(Message::Tool {
+                    call_id: call.id,
+                    content,
+                });
             }
         }
     }
@@ -169,6 +185,9 @@ impl Agent {
     /// 记录本轮结束事件并返回结果。
     fn finish(&mut self, reason: TurnEnd, final_text: String) -> Result<TurnOutcome> {
         self.log.append(&Event::TurnEnded { reason })?;
-        Ok(TurnOutcome { end: reason, final_text })
+        Ok(TurnOutcome {
+            end: reason,
+            final_text,
+        })
     }
 }

@@ -49,7 +49,12 @@ Environment for real models (OpenAI-compatible):
 /// Parse arguments manually; flags may appear anywhere, the rest joins into the prompt.
 /// 手动解析参数；flag 可以出现在任意位置，其余部分拼成提示词。
 fn parse_args() -> Result<Args> {
-    let mut args = Args { prompt: String::new(), faux: false, log: None, max_steps: 16 };
+    let mut args = Args {
+        prompt: String::new(),
+        faux: false,
+        log: None,
+        max_steps: 16,
+    };
     let mut words = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -89,13 +94,19 @@ fn faux_script() -> Vec<ChatResponse> {
                 name: "bash".to_string(),
                 args: serde_json::json!({ "command": "echo hello from faux tool" }),
             }],
-            usage: Usage { prompt_tokens: 10, completion_tokens: 5 },
+            usage: Usage {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+            },
             finish_reason: FinishReason::ToolCalls,
         },
         ChatResponse {
             content: "done: the faux tool ran".to_string(),
             tool_calls: Vec::new(),
-            usage: Usage { prompt_tokens: 20, completion_tokens: 8 },
+            usage: Usage {
+                prompt_tokens: 20,
+                completion_tokens: 8,
+            },
             finish_reason: FinishReason::Stop,
         },
     ]
@@ -110,7 +121,10 @@ async fn main() -> Result<()> {
     // Choose the provider and remember its model name for the session header.
     // 选择 provider，并记下模型名称用于会话头部记录。
     let (provider, model_name): (Arc<dyn Provider>, String) = if args.faux {
-        (Arc::new(FauxProvider::new(faux_script())), "faux".to_string())
+        (
+            Arc::new(FauxProvider::new(faux_script())),
+            "faux".to_string(),
+        )
     } else {
         let provider = OpenAiCompatProvider::from_env()?;
         let model = provider.model().to_string();

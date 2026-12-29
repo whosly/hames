@@ -133,7 +133,11 @@ impl Tool for BashTool {
         }
 
         if !output.status.success() {
-            bail!("command exited with {}: {}", output.status, combined.trim_end());
+            bail!(
+                "command exited with {}: {}",
+                output.status,
+                combined.trim_end()
+            );
         }
         Ok(combined)
     }

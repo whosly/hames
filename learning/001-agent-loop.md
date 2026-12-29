@@ -10,15 +10,36 @@
 * 为什么循环必须设步数上限
 * 取消请求怎么在两次模型调用之间生效。
 
+## 目标
+
+目标是让一只 agent 真正转起来：用户给一条消息，模型可以连续调用工具，工具结果回到模型，最后在明确的条件下结束。
+
+整个实现围绕一条主链路：
+
+main.rs 选择 provider → Agent::run_turn 驱动循环 → Provider::complete 请求模型 → ToolRegistry 执行工具 → 每一步写入 EventLog
+
 ## 产出文件
 
 - `Cargo.toml`、`src/lib.rs`：crate 名 `hames`，依赖 tokio、reqwest、serde、async-trait、anyhow。
-- `src/event.rs`：六种事件和 `TurnEnd`，`TurnEnd` 分别是 Completed、MaxSteps、Truncated、Error。
-- `src/session.rs`：追加写 JSONL，每条记录带单调递增的 seq，`read_records` 可以读回。
-- `src/provider.rs`：`Provider` trait、脚本化假 provider `FauxProvider`、非流式 OpenAI 兼容客户端 `OpenAiCompatProvider`。
-- `src/tools.rs`：`Tool` trait、工具注册表、`BashTool`，超时 60 秒，stdout 和 stderr 合并返回。
-- `src/agent.rs`：turn 状态机，用户消息进、工具循环、三种终止条件、每条 tool_call 都保证有对应的结果事件。
-- `src/main.rs`：CLI，支持 `--faux`、`--log`、`--max-steps`，真实模型走 `HAMES_API_KEY`、`HAMES_BASE_URL`、`HAMES_MODEL`。
+
+- `src/event.rs`：定义会话中的六种事件，SessionStarted、UserMessage、ModelResponded、ToolInvoked、ToolReturned、TurnEnded，以及结束原因 TurnEnd(Completed、MaxSteps、Truncated、Error)。事件是唯一真相源，后续的展示、重放、上下文组装都从它派生。
+
+- `src/session.rs`：EventLog 以 JSONL 追加写事件，每条记录带单调递增的 seq，每次追加后立即 flush，所以运行过程中就能读到日志；read_records 可以按行读回并解析为 EventRecord。
+
+- `src/provider.rs`：`Provider` trait 只暴露一个非流式方法 complete(ChatRequest) -> ChatResponse。FauxProvider 按脚本返回预设响应并记录收到的请求，供离线测试断言。`OpenAiCompatProvider` 把内部 Message 转换成 OpenAI 的 messages，把 ToolSpec 转成 tools，解析响应的 content、tool_calls、usage 和 finish_reason；它从 HAMES_API_KEY 或 OPENAI_API_KEY、HAMES_BASE_URL、HAMES_MODEL 读取配置。
+
+- `src/tools.rs`：`Tool` trait 包含 spec 和 execute，ToolRegistry 按名称查找并分发，未知工具返回错误；内置 `BashTool` 用 bash -c 执行命令，超时 60 秒，合并 stdout 和 stderr，非零退出码作为 Err 返回。
+
+- `src/agent.rs`：run_turn 是核心状态机。它先记录 UserMessage，在内存里构造 [System, User] 消息列表，然后进入循环：
+  1. 步数达到 max_steps 就记录 TurnEnded { MaxSteps } 并结束。
+  2. 构造 ChatRequest 调用 provider。provider 出错时记录 TurnEnded { Error } 并把错误返回给调用方。
+  3. 记录 ModelResponded，把 assistant 消息加入消息列表。
+  4. 如果 finish_reason 是 Length，直接以 Truncated 结束，不执行任何工具，因为截断响应里的工具调用可能不完整。
+  5. 如果没有 tool_calls，以 Completed 结束。
+  6. 对每个工具调用记录 ToolInvoked，执行工具，成功或失败都转成 ToolReturned { ok, content }，并把一条带相同 call_id 的 Message::Tool 加入消息列表。这样下一次模型请求中每个 tool_call 都有配对的结果消息。
+
+- `src/main.rs`：命令行入口，CLI，支持 `--faux`、`--log`、`--max-steps <n>`。默认日志写入 .hames/sessions/session-<epoch_ms>.jsonl。启动时写入 SessionStarted，运行一轮后打印最终文本、结束原因和日志路径。真实模型走 `HAMES_API_KEY`、`HAMES_BASE_URL`、`HAMES_MODEL`。
+
 - `tests/stage1.rs`：5 个离线测试，分别覆盖事件编号、两轮工具调用闭环与消息配对、未知工具的错误回传、步数上限、截断响应不执行工具。
 
 
