@@ -37,6 +37,154 @@
 | `src/agent.rs` | 每次模型调用从日志组装上下文并记录压缩事件 |
 | `src/main.rs` | 会话头写入系统提示词、预算参数 |
 
+## 实现走读
+
+### 整体数据流
+
+第一站里消息数组存在 `run_turn` 的内存变量中，每轮只从 `[System, 当前用户消息]` 开始。第二站把这段逻辑拆成下面这条链路：
+
+```text
+EventLog JSONL
+  -> read_records
+  -> plan_compaction(records, budget)
+       有需要就先 append ContextCompacted
+  -> assemble(records, budget) -> Vec<Message>
+  -> ChatRequest
+```
+
+关键点是每次模型调用前都重新走这条链路。`run_turn` 不再保存 `messages: Vec<Message>`，模型响应和工具结果只负责追加事件。下一轮或下一个工具步骤重新读日志、重新组装，所以多轮历史、工具配对关系和压缩效果都只依赖日志。
+
+### 事件层改动
+
+`src/event.rs` 有两个变化。
+
+第一，`SessionStarted` 增加 `system_prompt` 字段，并加上 `#[serde(default)]`。这样 `assemble(records, budget)` 只靠事件和预算就能拿到系统提示词，不需要额外参数；旧日志里没有这个字段时反序列化成空字符串，不会读失败。
+
+第二，新增压缩事件：
+
+```rust
+ContextCompacted { through_seq: u64, summary: String }
+```
+
+`through_seq` 表示“seq 小于等于这个值的事件都已经被摘要取代”。旧事件仍然留在追加日志里，`assemble` 读到时跳过这段前缀并注入摘要。这也让重放很自然：看完整日志得到压缩后的上下文，去掉压缩事件或只看 `through_seq` 之前的前缀，就能还原压缩前的上下文。
+
+### 预算怎么切
+
+`src/context.rs` 里定义了：
+
+```rust
+pub struct Budget {
+    pub context_tokens: usize,
+    pub output_reserve: usize,
+    pub tools_tokens: usize,
+}
+```
+
+`message_budget()` 返回：
+
+```text
+context_tokens - output_reserve - tools_tokens
+```
+
+三个部分分别对应模型上下文窗口、留给模型回答的输出预留、以及工具定义本身占用的 token。工具定义每次请求都会一起发给模型，所以它必须先扣掉；剩下的额度才由 system、摘要和历史消息共享。`Agent::new` 里用 `estimate_tools_tokens(&tools.specs())` 算一次工具开销，因为运行期间工具注册表不变。
+
+例如 `context_tokens = 100`、`output_reserve = 20`、`tools_tokens = 30`，留给消息的只有 50。测试 `budget_splits_window_into_output_tools_and_messages` 固定了这个计算方式。
+
+### token 估算
+
+没有引入 tokenizer，`estimate_tokens` 用启发式：
+
+```text
+ASCII 字符数除以 4 向上取整 + 非 ASCII 字符数
+```
+
+再给消息加固定开销：每条消息 4 token，每个工具调用 6 token，每个工具规格 8 token。工具调用的 id、name 和参数 JSON 也按同样规则估算。
+
+这个数字不等于真实模型的 token 数，所以实现把它当作统一度量：预算判断、裁剪、压缩切点都用同一个估算函数。以后接真实 tokenizer 时，只需要替换估算函数，预算和压缩逻辑不用改；`context_tokens` 和 `output_reserve` 要留出安全余量吸收误差。
+
+### assemble 纯函数
+
+`assemble` 的输入只有事件记录和预算，没有 IO、没有模型调用、没有全局状态，同样输入必然得到同样消息。内部分三步。
+
+第一步，找最新压缩事件。`latest_compaction` 在所有 `ContextCompacted` 里取 `through_seq` 最大的那个。
+
+第二步，把事件转换成消息并分组。`compose` 做这些映射：
+
+- `SessionStarted` 生成最前面的 `Message::System`
+- 压缩摘要生成一条带 `[context summary]` 前缀的 `Message::User`，放在 System 之后
+- `UserMessage` 生成 `Message::User`
+- `ModelResponded` 生成 `Message::Assistant`，并带上 `tool_calls`
+- `ToolReturned` 生成 `Message::Tool`，保留相同的 `call_id`
+- `ToolInvoked`、`TurnEnded`、`ContextCompacted` 本身不生成消息
+
+转换时按轮次分组：一条 `UserMessage` 开启一个 turn 块，后面的 Assistant 和 Tool 消息都归到这个块里。分组的意义在于裁剪时可以整轮丢弃，而不是在消息列表中间切一刀。
+
+第三步，`enforce_budget` 强制满足预算，顺序是：
+
+1. 总 token 没超就直接返回。
+2. 超了先丢摘要，因为摘要代表最旧的历史。
+3. 还超就从最旧 turn 开始整轮丢弃，始终保留最后一个 turn。
+4. 只剩 system 和当前 turn 仍超预算时，反复找文本内容最长的消息，按超出量截断它的文本并加 `[... truncated]` 标记，通常被截的是超长工具结果。
+5. 极端情况下只剩固定消息开销也放不下，才从最旧消息开始丢弃。
+
+这个过程不会删除 assistant 消息里的某一条 tool_call，也不会删除单个 Tool 消息，所以工具调用和结果的配对关系不会被打断。
+
+### plan_compaction 怎么选压缩点
+
+`assemble` 的裁剪会直接丢历史，但学习目标是既控制预算又保留旧信息，所以有 `plan_compaction`。
+
+它先按当前已有压缩事件组装一次，如果未裁剪上下文已经超过 `message_budget`，就寻找压缩切点：
+
+- 当前轮从最后一条 `UserMessage` 开始。
+- 候选切点只取 `seq` 小于当前用户消息的 `TurnEnded` 事件，且要晚于已生效的 `through_seq`。
+- 候选按时间从早到晚逐个尝试，每个候选都生成一份确定性摘要，模拟组装后看是否放得下。
+- 第一个放得下的切点被选中，这样能保留尽量多的近期轮次。
+- 如果所有候选都放不下，就选估算 token 最少的候选，前提是它确实比不压缩更省；否则返回 `None`。
+
+只在 `TurnEnded` 边界切分是关键设计：一轮里的 assistant tool_call 和对应的 tool 结果是绑定的，切在轮次结束才保证整个轮次要么保留、要么一起进摘要，不会出现孤立的 tool_call 或孤立的 Tool 消息。
+
+摘要由 `summarize_prefix` 确定性生成，内容包括被压缩轮数、最近最多 5 条用户消息片段、每条最多 60 字符、以及按工具名排序的调用次数。它不额外调用模型，方便测试和重放。
+
+### Agent 怎么接上
+
+`Agent::run_turn` 的循环每个模型步骤做三件事：
+
+```rust
+let records = read_records(self.log.path())?;
+let records = match plan_compaction(&records, &self.budget) {
+    Some(compaction) => {
+        self.log.append(&Event::ContextCompacted {
+            through_seq: compaction.through_seq,
+            summary: compaction.summary,
+        })?;
+        read_records(self.log.path())?
+    }
+    None => records,
+};
+let messages = assemble(&records, &self.budget);
+```
+
+之后构造 `ChatRequest { messages, tools: self.tools.specs() }`。拿到响应后只追加 `ModelResponded`，执行工具后只追加 `ToolInvoked` 和 `ToolReturned`，不再往内存消息列表里 push。下一次循环重新读日志并 `assemble`，工具调用和结果自然出现在正确位置。
+
+这样多轮对话的历史就自动带上了。第一站的第二个请求只有 `[System, 第二条用户消息]`；第二站第二个请求会包含 System、第一轮用户消息、第一轮 assistant 回复、第二条用户消息。测试 `agent_assembles_multi_turn_history_into_next_request` 验证了这一点。
+
+预算紧张时，`plan_compaction` 触发并写入 `ContextCompacted`，下一次 `assemble` 读到的就是摘要加近期事件。测试 `agent_compacts_history_when_budget_is_tight` 验证压缩事件被写入日志、摘要进入下一次请求、旧的长回答不再出现在请求里。
+
+### 测试在说明什么
+
+`tests/stage2.rs` 的 10 个测试分别固定了一个机制：
+
+- `assemble_derives_paired_messages_across_turns`：事件映射成消息、跨轮顺序、纯函数确定性。
+- `assemble_drops_oldest_turns_without_breaking_tool_pairs`：预算不够时丢最旧整轮，配对不破。
+- `assemble_truncates_oversized_tool_result_to_fit_budget`：超长工具结果被截断，结果 token 不超预算。
+- `compaction_event_replaces_prefix_with_summary_and_replay_keeps_before`：压缩事件用摘要替换前缀，压缩前前缀仍可重放。
+- `plan_compaction_cuts_at_completed_turn_boundary`：切点落在已结束轮次，优先保留近期历史。
+- `compaction_never_splits_tool_call_from_result`：含工具的轮次压缩后不留下孤立消息。
+- `budget_splits_window_into_output_tools_and_messages`：预算三分公式和 token 估算规则。
+- `agent_assembles_multi_turn_history_into_next_request`：agent 多轮请求包含历史。
+- `agent_compacts_history_when_budget_is_tight`：agent 自动写压缩事件并发送摘要。
+- `compaction_event_round_trips_and_old_logs_parse`：事件 JSONL 往返和旧日志兼容。
+
 ## 运行
 
 ```bash
@@ -76,16 +224,15 @@ cargo test
 
 确定性摘要不额外消耗模型调用、不引入新的失败路径，也方便单测；它保留轮数、用户请求片段和工具调用统计，足够验证压缩事件、切点选择和重放机制。真实产品里通常让模型生成语义摘要，那一步属于 agent 的非纯逻辑：生成结果写进 `ContextCompacted.summary` 后，`assemble` 仍然只读事件，纯函数性质不变。
 
-## 设计笔记
+## 设计取舍和遗留
+
+这次刻意做了三个取舍。token 估算用启发式而不是真实 tokenizer，保证纯函数和零依赖，代价是有误差，需要预算余量。压缩摘要用确定性拼接而不是模型生成，保证不增加模型调用和失败路径，代价是信息量有限；以后可以让模型生成摘要，只要把结果写进 `ContextCompacted.summary`，`assemble` 仍然保持纯函数。压缩边界约定必须落在轮次末尾，由 `plan_compaction` 保证；手工构造一个切在轮次中部的压缩事件可能拆散配对。
 
 - 每条 `ModelResponded` 都映射成 `Message::Assistant`，即使 content 为空且只有 tool_calls；每个 `ToolReturned` 映射成同 call_id 的 `Message::Tool`，保持第一站的配对规则。
 - 摘要作为带 `[context summary]` 前缀的 User 消息注入 System 之后，兼容 OpenAI 风格消息角色，同时让模型和测试都能识别这是压缩摘要。
 - `enforce_budget` 的裁剪顺序是先摘要、再最旧整轮、再截断最长文本；摘要代表最旧历史，按时间新旧顺序丢弃符合“最近信息优先保留”的策略。
-- 日志兼容：旧版 `SessionStarted` 没有 `system_prompt` 字段，反序列化默认成空字符串，旧日志仍可读，只是不会产生 System 消息。
-- `plan_compaction` 用确定性摘要估算候选切点 token，选第一个能放下的切点以保留尽量多的近期轮次；若当前轮本身就超预算，则选能最大缩小上下文的切点，交给 `assemble` 截断当前轮内容。
-- 预算里的 `tools_tokens` 在 agent 构造时计算一次，因为工具注册表在运行期间不变。
 
-## 遗留
+仍待处理的部分：
 
 - token 估算仍是启发式，没有接入具体模型的 tokenizer；不同模型中文/代码的偏差需要靠安全余量吸收。
 - 确定性摘要只保留有限信息，不包含 assistant 回答与工具输出细节；后续可以改成模型生成摘要，事件格式不变。
