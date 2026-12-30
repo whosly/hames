@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "A learning project for building an agent harness and orchestration runtime"
 license = "MIT"
+exclude = ["AGENTS.md", "benches/", "docs/", "learning/", "scripts/"]
 
 [dependencies]
 anyhow = "1"

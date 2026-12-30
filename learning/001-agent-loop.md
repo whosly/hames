@@ -28,7 +28,7 @@ main.rs 选择 provider → Agent::run_turn 驱动循环 → Provider::complete 
 
 - `src/provider.rs`：`Provider` trait 只暴露一个非流式方法 complete(ChatRequest) -> ChatResponse。FauxProvider 按脚本返回预设响应并记录收到的请求，供离线测试断言。`OpenAiCompatProvider` 把内部 Message 转换成 OpenAI 的 messages，把 ToolSpec 转成 tools，解析响应的 content、tool_calls、usage 和 finish_reason；它从 HAMES_API_KEY 或 OPENAI_API_KEY、HAMES_BASE_URL、HAMES_MODEL 读取配置。
 
-- `src/tools.rs`：`Tool` trait 包含 spec 和 execute，ToolRegistry 按名称查找并分发，未知工具返回错误；内置 `BashTool` 用 bash -c 执行命令，超时 60 秒，合并 stdout 和 stderr，非零退出码作为 Err 返回。
+- `src/tools.rs`：`Tool` trait 包含 spec 和 execute，ToolRegistry 按名称查找并分发，未知工具返回错误；内置 `BashTool` 用 bash -c 执行命令，超时 60 秒，合并 stdout 和 stderr，非零退出码作为 Err 返回。新增 `ReadFileTool`，参数 `path`，读取 UTF-8 文本文件，文件不存在或不是 UTF-8 时返回 Err。
 
 - `src/agent.rs`：run_turn 是核心状态机。它先记录 UserMessage，在内存里构造 [System, User] 消息列表，然后进入循环：
   1. 步数达到 max_steps 就记录 TurnEnded { MaxSteps } 并结束。
@@ -38,9 +38,9 @@ main.rs 选择 provider → Agent::run_turn 驱动循环 → Provider::complete 
   5. 如果没有 tool_calls，以 Completed 结束。
   6. 对每个工具调用记录 ToolInvoked，执行工具，成功或失败都转成 ToolReturned { ok, content }，并把一条带相同 call_id 的 Message::Tool 加入消息列表。这样下一次模型请求中每个 tool_call 都有配对的结果消息。
 
-- `src/main.rs`：命令行入口，CLI，支持 `--faux`、`--log`、`--max-steps <n>`。默认日志写入 .hames/sessions/session-<epoch_ms>.jsonl。启动时写入 SessionStarted，运行一轮后打印最终文本、结束原因和日志路径。真实模型走 `HAMES_API_KEY`、`HAMES_BASE_URL`、`HAMES_MODEL`。
+- `src/main.rs`：命令行入口，CLI，支持 `--interactive`（`-i`）、`--faux`、`--log`、`--max-steps <n>`。默认日志写入 .hames/sessions/session-<epoch_ms>.jsonl。启动时写入 SessionStarted，打印每轮最终文本、结束原因和日志路径。`--interactive` 从 stdin 每行读取一条提示词，在同一个 agent 和同一份日志上循环调用 `run_turn`，输入 `exit` 或 `quit` 结束；faux 脚本提供 16 轮演示响应。真实模型走 `HAMES_API_KEY`、`HAMES_BASE_URL`、`HAMES_MODEL`。
 
-- `tests/stage1.rs`：5 个离线测试，分别覆盖事件编号、两轮工具调用闭环与消息配对、未知工具的错误回传、步数上限、截断响应不执行工具。
+- `tests/stage1.rs`：9 个离线测试，分别覆盖事件编号、两轮工具调用闭环与消息配对、未知工具的错误回传、步数上限、截断响应不执行工具、`read_file` 读取文件、从日志累加 usage、provider 错误写入 `TurnEnded { Error }` 并返回 Err、同一日志记录连续多轮。
 
 
 ## 模块
@@ -61,6 +61,9 @@ main.rs 选择 provider → Agent::run_turn 驱动循环 → Provider::complete 
 ```bash
 # 离线演示：假 provider 脚本会先调一次 bash，再给出最终回答
 cargo run -- "hello" --faux
+
+# 多轮交互：每行一条消息，每次调用 run_turn 都追加到同一份日志
+printf 'first\nsecond\n' | cargo run -- --interactive --faux
 
 # 接真实模型（OpenAI 兼容接口）
 export HAMES_API_KEY=...
@@ -106,6 +109,27 @@ session_started -> user_message -> model_responded（带 bash 调用）(tool_cal
 第一站未实现。现在只能进程级取消，日志停在中断处；等第四站做恢复时，从日志重建状态再继续。
 
 
+## 第二轮补充问题
+
+1. `finish_reason` 为 `length` 时除了停下还能怎么做，各自代价是什么？
+
+- 停下并标记 `Truncated`：当前实现，安全且不追加成本，但这一轮拿不到完整结果。
+- 带更小的 max tokens 重试：多花一次完整 prompt 的 token 和一轮延迟，强制模型输出更短但完整的回答，代价是信息量减少，且仍可能再次 length。
+- 带更大的 max tokens 重试：只在自己设置的上限低于模型硬上限时有效；如果已经撞到模型输出硬上限，仍会 length，还多花一次调用。
+- 追加提示让模型接着被截断的内容继续：保留已生成部分，但要多花 token 做拼接和去重，截断在工具调用中间时同样不能执行残缺调用。
+- 直接执行截断响应里的工具调用：不可取，参数 JSON 可能不完整或语义失真，所以当前实现不执行。
+
+2. 用户连续发两条消息时，第二次请求应该带什么？
+
+应该带完整历史：System、第一条 UserMessage、第一轮所有 Assistant（含 tool_calls）和配对的 Tool 结果、第一条 TurnEnded，再接第二条 UserMessage。当前 `run_turn` 每轮只构造 `[System, 当前 user_text]`，所以第二次请求只带第二条消息，第一轮上下文会丢失。截断或失败的轮次也要按事件日志里的真实记录决定是否带入。
+
+3. 第二站为什么把消息组装改成从事件日志推导的纯函数 `assemble(events, budget)`？
+
+- 事件日志是唯一真相源；内存里的 messages 和日志会随着多轮、错误、截断分叉，从日志推导能保证重放结果一致。
+- 多轮历史本来就在日志里，`assemble` 可以直接把 UserMessage、ModelResponded、ToolInvoked/ToolReturned 映射成带配对的 Message 序列，不会像当前实现那样每轮重新开始。
+- 预算控制放在纯函数里，输入相同的事件和 budget 就得到相同的消息数组，方便单测覆盖裁剪和压缩规则；压缩本身也作为事件记录，重放能还原压缩前后上下文。
+- 进程崩溃或恢复后可以从日志重建请求，不需要额外的内存状态。
+
 ## 设计笔记
 
 - 日志只记最终完整响应，流式增量以后只进 UI，不进日志。
@@ -113,6 +137,7 @@ session_started -> user_message -> model_responded（带 bash 调用）(tool_cal
 - provider 抽象只有 `complete` 一个方法，先跑通非流式；流式是后面的增强。
 - BashTool 的失败用 `Err` 返回，由 agent 统一转换成 `ok: false` 的 `ToolReturned`，保证配对不破。
 - 消息列表目前存在内存里，第二站会改成 `assemble(events, budget)` 纯函数，从事件日志推导。
+- main.rs 的多轮循环只复用同一个 Agent 和同一份 EventLog，每次 `run_turn` 都会追加 `UserMessage`、模型响应和 `TurnEnded`；上下文丢失问题留给第二站的 `assemble` 解决。
 
 ## 遗留
 

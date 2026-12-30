@@ -40,9 +40,6 @@ logs/
 .hames/
 
 # Application configuration (never commit credentials)
-.env
-.env.local.*
-.env.dev
 application-local.yml
 application-local.properties
 application-dev.yml
@@ -65,6 +62,13 @@ replay_pid*
 .codegraph/
 openspec/
 
+# Console control-plane H2 files (may contain lab passwords)
+data/
+.env
+.env.local.*
+.env.dev
+.private/
+.tmp/
 
 # Audit trail runtime data: contains observed statements, never commit it.
 # Only the runtime spool directory at repo root (not src/.../audit/ sources).
@@ -79,5 +83,3 @@ openspec/
 console-ui/node_modules/
 console-ui/dist/
 
-# Console control-plane H2 files (may contain lab passwords)
-/data/

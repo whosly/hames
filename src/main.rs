@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use hames::tools::ToolRegistry;
 /// System prompt for the CLI agent.
 /// CLI agent 使用的系统提示词。
 const SYSTEM_PROMPT: &str = "You are a coding agent working in the current directory. \
-Use the bash tool to inspect files and run commands. Answer with text when the task is done.";
+Use the bash or read_file tools to inspect files and run commands. Answer with text when the task is done.";
 
 /// Parsed command-line arguments.
 /// 解析后的命令行参数。
@@ -22,6 +23,9 @@ struct Args {
     /// The user prompt for this run.
     /// 本次运行的用户提示词。
     prompt: String,
+    /// Read one prompt per line from stdin and run a turn for each.
+    /// 从 stdin 每行读取一条提示词，并为每行运行一轮。
+    interactive: bool,
     /// Use the scripted offline provider instead of a real one.
     /// 使用脚本化的离线 provider，而不是真实 provider。
     faux: bool,
@@ -37,7 +41,9 @@ struct Args {
 /// 把 CLI 用法打印到 stderr。
 fn print_usage() {
     eprintln!(
-        "usage: hames <prompt> [--faux] [--log <path>] [--max-steps <n>]
+        "usage: hames [prompt] [--interactive] [--faux] [--log <path>] [--max-steps <n>]
+
+  --interactive, -i  Read one prompt per line from stdin; each line is one turn
 
 Environment for real models (OpenAI-compatible):
   HAMES_BASE_URL   default https://api.openai.com/v1
@@ -51,6 +57,7 @@ Environment for real models (OpenAI-compatible):
 fn parse_args() -> Result<Args> {
     let mut args = Args {
         prompt: String::new(),
+        interactive: false,
         faux: false,
         log: None,
         max_steps: 16,
@@ -59,6 +66,7 @@ fn parse_args() -> Result<Args> {
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--interactive" | "-i" => args.interactive = true,
             "--faux" => args.faux = true,
             "--log" => {
                 args.log = Some(PathBuf::from(it.next().context("--log needs a path")?));
@@ -76,21 +84,26 @@ fn parse_args() -> Result<Args> {
         }
     }
     args.prompt = words.join(" ");
-    if args.prompt.trim().is_empty() {
+    if args.prompt.trim().is_empty() && !args.interactive {
         print_usage();
         bail!("no prompt given");
     }
     Ok(args)
 }
 
-/// Offline demo script: one tool call, then a final answer.
-/// 离线演示脚本：先一次工具调用，再给出最终回答。
+/// Number of turns the offline faux provider can serve in one session.
+/// 离线 faux provider 在一次会话中可以提供的轮数。
+const FAUX_TURNS: usize = 16;
+
+/// Offline demo script: each turn runs one tool call, then gives a final answer.
+/// 离线演示脚本：每一轮先执行一次工具调用，再给出最终回答。
 fn faux_script() -> Vec<ChatResponse> {
-    vec![
-        ChatResponse {
+    let mut script = Vec::new();
+    for turn in 1..=FAUX_TURNS {
+        script.push(ChatResponse {
             content: String::new(),
             tool_calls: vec![ToolCall {
-                id: "faux-1".to_string(),
+                id: format!("faux-{turn}"),
                 name: "bash".to_string(),
                 args: serde_json::json!({ "command": "echo hello from faux tool" }),
             }],
@@ -99,8 +112,8 @@ fn faux_script() -> Vec<ChatResponse> {
                 completion_tokens: 5,
             },
             finish_reason: FinishReason::ToolCalls,
-        },
-        ChatResponse {
+        });
+        script.push(ChatResponse {
             content: "done: the faux tool ran".to_string(),
             tool_calls: Vec::new(),
             usage: Usage {
@@ -108,12 +121,13 @@ fn faux_script() -> Vec<ChatResponse> {
                 completion_tokens: 8,
             },
             finish_reason: FinishReason::Stop,
-        },
-    ]
+        });
+    }
+    script
 }
 
-/// Entry point: pick a provider, open a session log, run one turn and print the result.
-/// 入口：选择 provider，打开会话日志，运行一轮并打印结果。
+/// Entry point: pick a provider, open a session log, run turns and print the result.
+/// 入口：选择 provider，打开会话日志，运行一轮或多轮并打印结果。
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = parse_args()?;
@@ -141,9 +155,47 @@ async fn main() -> Result<()> {
     };
     let mut agent = Agent::new(provider, ToolRegistry::with_builtins(), log, config);
 
-    let outcome = agent.run_turn(&args.prompt).await?;
-    println!("{}", outcome.final_text);
-    eprintln!("[turn ended: {:?}]", outcome.end);
+    let mut turn_number = 0usize;
+    if !args.prompt.trim().is_empty() {
+        turn_number += 1;
+        let outcome = agent.run_turn(&args.prompt).await?;
+        println!("{}", outcome.final_text);
+        eprintln!("[turn {turn_number} ended: {:?}]", outcome.end);
+    }
+
+    // Interactive loop: each line is one independent run_turn on the same agent and log.
+    // 多轮循环：每一行都在同一个 agent 和同一份日志上运行一次独立的 run_turn。
+    if args.interactive {
+        let stdin = io::stdin();
+        let mut line = String::new();
+        loop {
+            eprint!("hames> ");
+            io::stderr().flush()?;
+            line.clear();
+            if stdin.read_line(&mut line)? == 0 {
+                eprintln!();
+                break;
+            }
+            let text = line.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if matches!(text, "exit" | "quit") {
+                break;
+            }
+            turn_number += 1;
+            match agent.run_turn(text).await {
+                Ok(outcome) => {
+                    println!("{}", outcome.final_text);
+                    eprintln!("[turn {turn_number} ended: {:?}]", outcome.end);
+                }
+                Err(err) => {
+                    eprintln!("[turn {turn_number} error: {err:#}]");
+                }
+            }
+        }
+    }
+
     eprintln!("[log: {}]", agent.log_path().display());
     Ok(())
 }

@@ -1,3 +1,4 @@
+use std::fs;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -39,6 +40,7 @@ impl ToolRegistry {
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
         registry.register(Box::new(BashTool));
+        registry.register(Box::new(ReadFileTool));
         registry
     }
 
@@ -140,5 +142,38 @@ impl Tool for BashTool {
             );
         }
         Ok(combined)
+    }
+}
+
+/// Reads a UTF-8 text file and returns its contents.
+/// 读取 UTF-8 文本文件并返回其内容。
+pub struct ReadFileTool;
+
+#[async_trait]
+impl Tool for ReadFileTool {
+    /// Expose the `read_file` tool with a single `path` string argument.
+    /// 暴露 `read_file` 工具，只有一个字符串参数 `path`。
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "read_file".to_string(),
+            description: "Read a UTF-8 text file and return its contents.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path of the file to read." }
+                },
+                "required": ["path"]
+            }),
+        }
+    }
+
+    /// Read the file at `path`; missing or non-UTF-8 files return an error.
+    /// 读取 `path` 指向的文件；文件不存在或不是 UTF-8 时返回错误。
+    async fn execute(&self, args: Value) -> Result<String> {
+        let path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .context("read_file tool requires a string argument `path`")?;
+        fs::read_to_string(path).with_context(|| format!("failed to read file `{path}`"))
     }
 }
