@@ -51,8 +51,8 @@ fn new_agent(provider: Arc<FauxProvider>, log_path: &PathBuf, max_steps: u32) ->
         ToolRegistry::with_builtins(),
         log,
         AgentConfig {
-            system_prompt: "You are a test agent.".to_string(),
             max_steps,
+            ..AgentConfig::default()
         },
     )
 }
@@ -285,8 +285,8 @@ async fn provider_error_is_logged_and_returned() {
         ToolRegistry::with_builtins(),
         log,
         AgentConfig {
-            system_prompt: "You are a test agent.".to_string(),
             max_steps: 8,
+            ..AgentConfig::default()
         },
     );
 

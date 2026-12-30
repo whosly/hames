@@ -8,11 +8,8 @@ hames 是马具上连接颈圈与挽绳的那对弧形件：它属于 harness �
 ## 学习笔记
 
 - [第一站：一只 agent 怎么转起来](learning/001-agent-loop.md)
+- [第二站：上下文怎么不爆](learning/002-context-budget.md)
 
 ## 后续站点
 
-第二站：上下文怎么不爆（`assemble` 纯函数、预算、压缩事件）。
-
 第三站：编排到底是什么（多 agent 原语与五个模式）。
-
-见 `docs/001-About.md`。

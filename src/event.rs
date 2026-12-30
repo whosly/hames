@@ -16,6 +16,10 @@ pub enum Event {
         /// Model identifier as configured in the provider.
         /// provider 中配置的模型标识。
         model: String,
+        /// System prompt placed first in every assembled request.
+        /// 每次组装请求时放在最前面的系统提示词。
+        #[serde(default)]
+        system_prompt: String,
     },
     /// The user's input for this turn.
     /// 用户在本轮输入的内容。
@@ -45,6 +49,9 @@ pub enum Event {
     /// The turn is over; the reason tells why.
     /// 本轮结束，reason 说明结束的原因。
     TurnEnded { reason: TurnEnd },
+    /// Older history up to `through_seq` was compacted into `summary`.
+    /// 截至 `through_seq` 的旧历史已被压缩成 `summary`。
+    ContextCompacted { through_seq: u64, summary: String },
 }
 
 impl Event {
@@ -58,6 +65,7 @@ impl Event {
             Event::ToolInvoked { .. } => "tool_invoked",
             Event::ToolReturned { .. } => "tool_returned",
             Event::TurnEnded { .. } => "turn_ended",
+            Event::ContextCompacted { .. } => "context_compacted",
         }
     }
 }

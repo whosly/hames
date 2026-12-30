@@ -35,6 +35,12 @@ struct Args {
     /// Step budget for the turn.
     /// 本轮的步数预算。
     max_steps: u32,
+    /// Model context window in tokens.
+    /// 模型上下文窗口的 token 数。
+    context_tokens: usize,
+    /// Tokens reserved for the model's completion.
+    /// 预留给模型补全的输出 token。
+    output_reserve: usize,
 }
 
 /// Print CLI usage to stderr.
@@ -42,8 +48,11 @@ struct Args {
 fn print_usage() {
     eprintln!(
         "usage: hames [prompt] [--interactive] [--faux] [--log <path>] [--max-steps <n>]
+              [--context-tokens <n>] [--output-reserve <n>]
 
   --interactive, -i  Read one prompt per line from stdin; each line is one turn
+  --context-tokens   Model context window size in tokens (default 8192)
+  --output-reserve   Tokens reserved for the completion (default 1024)
 
 Environment for real models (OpenAI-compatible):
   HAMES_BASE_URL   default https://api.openai.com/v1
@@ -61,6 +70,8 @@ fn parse_args() -> Result<Args> {
         faux: false,
         log: None,
         max_steps: 16,
+        context_tokens: 8192,
+        output_reserve: 1024,
     };
     let mut words = Vec::new();
     let mut it = std::env::args().skip(1);
@@ -74,6 +85,14 @@ fn parse_args() -> Result<Args> {
             "--max-steps" => {
                 let value = it.next().context("--max-steps needs a number")?;
                 args.max_steps = value.parse().context("--max-steps must be a number")?;
+            }
+            "--context-tokens" => {
+                let value = it.next().context("--context-tokens needs a number")?;
+                args.context_tokens = value.parse().context("--context-tokens must be a number")?;
+            }
+            "--output-reserve" => {
+                let value = it.next().context("--output-reserve needs a number")?;
+                args.output_reserve = value.parse().context("--output-reserve must be a number")?;
             }
             "-h" | "--help" => {
                 print_usage();
@@ -147,11 +166,15 @@ async fn main() -> Result<()> {
 
     let log_path = args.log.unwrap_or_else(default_log_path);
     let mut log = EventLog::create(&log_path)?;
-    log.append(&Event::SessionStarted { model: model_name })?;
+    log.append(&Event::SessionStarted {
+        model: model_name,
+        system_prompt: SYSTEM_PROMPT.to_string(),
+    })?;
 
     let config = AgentConfig {
-        system_prompt: SYSTEM_PROMPT.to_string(),
         max_steps: args.max_steps,
+        context_tokens: args.context_tokens,
+        output_reserve: args.output_reserve,
     };
     let mut agent = Agent::new(provider, ToolRegistry::with_builtins(), log, config);
 

@@ -3,22 +3,26 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
+use crate::context::{assemble, estimate_tools_tokens, plan_compaction, Budget};
 use crate::event::Event;
 pub use crate::event::TurnEnd;
-use crate::provider::{ChatRequest, FinishReason, Message, Provider};
-use crate::session::EventLog;
+use crate::provider::{ChatRequest, FinishReason, Provider};
+use crate::session::{read_records, EventLog};
 use crate::tools::ToolRegistry;
 
 /// Static configuration of one agent.
 /// 一个 agent 的静态配置。
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    /// System prompt placed first in every request.
-    /// 每次请求最前面的系统提示词。
-    pub system_prompt: String,
     /// Hard cap on model calls in one turn.
     /// 单轮内模型调用的硬上限。
     pub max_steps: u32,
+    /// Total context window of the model in estimated tokens.
+    /// 模型上下文窗口的估算 token 总量。
+    pub context_tokens: usize,
+    /// Tokens reserved for the model's completion.
+    /// 预留给模型补全的输出 token。
+    pub output_reserve: usize,
 }
 
 impl Default for AgentConfig {
@@ -26,8 +30,9 @@ impl Default for AgentConfig {
     /// 学习项目的合理默认值。
     fn default() -> Self {
         Self {
-            system_prompt: "You are a helpful coding assistant.".to_string(),
             max_steps: 16,
+            context_tokens: 8192,
+            output_reserve: 1024,
         }
     }
 }
@@ -59,6 +64,9 @@ pub struct Agent {
     /// Static configuration.
     /// 静态配置。
     config: AgentConfig,
+    /// Token budget derived from the config and tool definitions.
+    /// 由配置与工具定义推导出的 token 预算。
+    budget: Budget,
 }
 
 impl Agent {
@@ -70,11 +78,17 @@ impl Agent {
         log: EventLog,
         config: AgentConfig,
     ) -> Self {
+        let budget = Budget {
+            context_tokens: config.context_tokens,
+            output_reserve: config.output_reserve,
+            tools_tokens: estimate_tools_tokens(&tools.specs()),
+        };
         Self {
             provider,
             tools,
             log,
             config,
+            budget,
         }
     }
 
@@ -93,19 +107,6 @@ impl Agent {
             text: user_text.to_string(),
         })?;
 
-        // Stage 1: messages live in memory for one turn.
-        // Stage 2 replaces this with a pure `assemble(events, budget)` function.
-        // 第一站：消息列表只在一轮之内保存在内存里。
-        // 第二站会用纯函数 `assemble(events, budget)` 替换它。
-        let mut messages = vec![
-            Message::System {
-                content: self.config.system_prompt.clone(),
-            },
-            Message::User {
-                content: user_text.to_string(),
-            },
-        ];
-
         let mut final_text = String::new();
         let mut steps = 0u32;
 
@@ -117,8 +118,23 @@ impl Agent {
             }
             steps += 1;
 
+            // Rebuild the request from the event log; compact older completed turns when over budget.
+            // 从事件日志重建请求；超出预算时先把较早的完整轮次压缩成摘要事件。
+            let records = read_records(self.log.path())?;
+            let records = match plan_compaction(&records, &self.budget) {
+                Some(compaction) => {
+                    self.log.append(&Event::ContextCompacted {
+                        through_seq: compaction.through_seq,
+                        summary: compaction.summary,
+                    })?;
+                    read_records(self.log.path())?
+                }
+                None => records,
+            };
+            let messages = assemble(&records, &self.budget);
+
             let request = ChatRequest {
-                messages: messages.clone(),
+                messages,
                 tools: self.tools.specs(),
             };
             let response = match self.provider.complete(request).await {
@@ -137,10 +153,6 @@ impl Agent {
                 usage: response.usage,
                 finish_reason: response.finish_reason.clone(),
             })?;
-            messages.push(Message::Assistant {
-                content: response.content.clone(),
-                tool_calls: response.tool_calls.clone(),
-            });
             final_text = response.content;
 
             // A truncated response may contain cut-off tool calls; do not run them.
@@ -171,12 +183,8 @@ impl Agent {
                 self.log.append(&Event::ToolReturned {
                     call_id: call.id.clone(),
                     ok,
-                    content: content.clone(),
-                })?;
-                messages.push(Message::Tool {
-                    call_id: call.id,
                     content,
-                });
+                })?;
             }
         }
     }
